@@ -2,21 +2,28 @@
 package com.red5pro.ice;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import java.lang.management.ManagementFactory;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.SocketTimeoutException;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+
+import com.sun.management.OperatingSystemMXBean;
 
 /**
  * Tests which pairs the connectivity check pacer selects, when it stops and when it is started again.
@@ -72,6 +79,23 @@ public class ConnectivityCheckPacingTest {
     }
 
     @Test
+    public void testAgentWithOnlyMaskedTcpPairIsIdle() throws Exception {
+        Component component = createTcpPair(CandidateTcpType.ACTIVE, 9).getParentComponent();
+        TransportAddress address = new TransportAddress(InetAddress.getByName("198.51.100.1"), 9, Transport.TCP);
+        RemoteCandidate remote = new RemoteCandidate(address, component, CandidateType.HOST_CANDIDATE, "1", 1518280447L, null);
+        remote.setTcpType(CandidateTcpType.ACTIVE);
+        component.addRemoteCandidate(remote);
+        agent.startConnectivityEstablishment();
+        assertFalse("The masked pair must be on the check list", stream.getCheckList().isEmpty());
+        Thread.sleep(500);
+        double running = coresInUse();
+        assertTrue("Cores in use while waiting for the peer: " + running, running < 0.5);
+        agent.free();
+        double freed = coresInUse();
+        assertTrue("Cores in use after the agent was freed: " + freed, freed < 0.5);
+    }
+
+    @Test
     public void testStopEndsDrainOfOrdinaryChecks() throws Exception {
         EndlessCheckList checkList = new EndlessCheckList(stream, createTcpPair(CandidateTcpType.ACTIVE, 9));
         ConnectivityCheckClient client = new ConnectivityCheckClient(agent);
@@ -94,11 +118,10 @@ public class ConnectivityCheckPacingTest {
     public void testCheckTriggeredAfterWindowIsSent() throws Exception {
         LocalCandidate local = createUdpCandidate();
         try (DatagramSocket peer = startWithSilentPeer(local)) {
-            String ordinaryCheck = receiveBindingRequest(peer, 2000);
-            assertNotNull("No ordinary check was sent", ordinaryCheck);
-            Thread.sleep(AFTER_CHECK_WINDOW);
+            Set<String> ordinaryChecks = receiveBindingRequests(peer, AFTER_CHECK_WINDOW);
+            assertFalse("No ordinary check was sent", ordinaryChecks.isEmpty());
             triggerCheckFrom(peer, local);
-            assertNewCheckReceived(peer, ordinaryCheck);
+            assertNewCheckReceived(peer, ordinaryChecks);
         }
     }
 
@@ -106,11 +129,10 @@ public class ConnectivityCheckPacingTest {
     public void testNominationAfterWindowIsSent() throws Exception {
         LocalCandidate local = createUdpCandidate();
         try (DatagramSocket peer = startWithSilentPeer(local)) {
-            String ordinaryCheck = receiveBindingRequest(peer, 2000);
-            assertNotNull("No ordinary check was sent", ordinaryCheck);
-            Thread.sleep(AFTER_CHECK_WINDOW);
+            Set<String> ordinaryChecks = receiveBindingRequests(peer, AFTER_CHECK_WINDOW);
+            assertFalse("No ordinary check was sent", ordinaryChecks.isEmpty());
             agent.nominate(agent.findCandidatePair(local.getTransportAddress(), addressOf(peer)));
-            assertNewCheckReceived(peer, ordinaryCheck);
+            assertNewCheckReceived(peer, ordinaryChecks);
         }
     }
 
@@ -125,15 +147,34 @@ public class ConnectivityCheckPacingTest {
     }
 
     private CandidatePair createTcpPair(CandidateTcpType remoteTcpType, int remotePort) throws Exception {
-        Component component = agent.createComponent(stream, Transport.TCP, 52000, 52000, 52100);
+        int port;
+        try (ServerSocket free = new ServerSocket(0)) {
+            port = free.getLocalPort();
+        }
+        Component component = agent.createComponent(stream, Transport.TCP, port, port, port + 100);
         TransportAddress address = new TransportAddress(InetAddress.getByName("198.51.100.1"), remotePort, Transport.TCP);
         RemoteCandidate remote = new RemoteCandidate(address, component, CandidateType.HOST_CANDIDATE, "1", 1518280447L, null);
         remote.setTcpType(remoteTcpType);
         return agent.createCandidatePair(component.getLocalCandidates().get(0), remote);
     }
 
+    /**
+     * Returns the average number of cores used by this process during one second.
+     */
+    private static double coresInUse() throws InterruptedException {
+        OperatingSystemMXBean os = (OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean();
+        long cpu = os.getProcessCpuTime();
+        long wall = System.nanoTime();
+        Thread.sleep(1000);
+        return (double) (os.getProcessCpuTime() - cpu) / (System.nanoTime() - wall);
+    }
+
     private LocalCandidate createUdpCandidate() throws Exception {
-        Component component = agent.createComponent(stream, Transport.UDP, 52200, 52200, 52300);
+        int port;
+        try (DatagramSocket free = new DatagramSocket(0)) {
+            port = free.getLocalPort();
+        }
+        Component component = agent.createComponent(stream, Transport.UDP, port, port, port + 100);
         LocalCandidate local = component.getLocalCandidates().stream()
                 .filter(c -> c.getType() == CandidateType.HOST_CANDIDATE && !c.getTransportAddress().isIPv6()).findFirst().orElse(null);
         assertNotNull("An IPv4 host candidate is required", local);
@@ -160,18 +201,34 @@ public class ConnectivityCheckPacingTest {
     }
 
     /**
-     * Fails unless the peer receives a check that is not a retransmission of the previous one.
+     * Fails unless the peer receives a check that is not a retransmission of a previous one.
      */
-    private static void assertNewCheckReceived(DatagramSocket peer, String previousCheck) throws Exception {
+    private static void assertNewCheckReceived(DatagramSocket peer, Set<String> previousChecks) throws Exception {
         long deadline = System.currentTimeMillis() + 2000;
         long remaining;
         while ((remaining = deadline - System.currentTimeMillis()) > 0) {
             String check = receiveBindingRequest(peer, (int) remaining);
-            if (check != null && !check.equals(previousCheck)) {
+            if (check != null && !previousChecks.contains(check)) {
                 return;
             }
         }
         throw new AssertionError("No new connectivity check was sent to the peer");
+    }
+
+    /**
+     * Returns the transaction IDs of all binding requests received within the duration.
+     */
+    private static Set<String> receiveBindingRequests(DatagramSocket peer, long duration) throws Exception {
+        Set<String> checks = new HashSet<>();
+        long deadline = System.currentTimeMillis() + duration;
+        long remaining;
+        while ((remaining = deadline - System.currentTimeMillis()) > 0) {
+            String check = receiveBindingRequest(peer, (int) remaining);
+            if (check != null) {
+                checks.add(check);
+            }
+        }
+        return checks;
     }
 
     /**
