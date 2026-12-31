@@ -122,8 +122,18 @@ public class CheckList extends PriorityBlockingQueue<CandidatePair> {
     }
 
     /**
+     * Determines whether there are pairs in the triggered check queue.
+     *
+     * @return true if at least one triggered check is waiting to be sent and false otherwise
+     */
+    boolean hasTriggeredChecks() {
+        return !triggeredCheckQueue.isEmpty();
+    }
+
+    /**
      * Returns the next {@link CandidatePair} that is eligible for a regular connectivity check. According to RFC 5245 this would be the highest
-     * priority pair that is in the Waiting state or, if there is no such pair, the highest priority Frozen {@link CandidatePair}.
+     * priority pair that is in the Waiting state or, if there is no such pair, the highest priority Frozen {@link CandidatePair}. Pairs whose
+     * remote candidate only opens outbound connections are passed over and keep their state, since we can not send a check for them.
      *
      * @return the next {@link CandidatePair} that is eligible for a regular connectivity check, which would either be the highest priority
      * Waiting pair or, when there's no such pair, the highest priority Frozen pair or null otherwise
@@ -134,7 +144,7 @@ public class CheckList extends PriorityBlockingQueue<CandidatePair> {
         }
         CandidatePair highestPriorityPair = null;
         for (CandidatePair pair : this) {
-            if (pair.getState() == CandidatePairState.WAITING) {
+            if (pair.getState() == CandidatePairState.WAITING && !pair.isRemoteOutboundOnly()) {
                 if (highestPriorityPair == null || pair.getPriority() > highestPriorityPair.getPriority()) {
                     highestPriorityPair = pair;
                 }
@@ -144,7 +154,7 @@ public class CheckList extends PriorityBlockingQueue<CandidatePair> {
             return highestPriorityPair;
         }
         for (CandidatePair pair : this) {
-            if (pair.getState() == CandidatePairState.FROZEN) {
+            if (pair.getState() == CandidatePairState.FROZEN && !pair.isRemoteOutboundOnly()) {
                 if (highestPriorityPair == null || pair.getPriority() > highestPriorityPair.getPriority()) {
                     highestPriorityPair = pair;
                     pair.setStateWaiting();

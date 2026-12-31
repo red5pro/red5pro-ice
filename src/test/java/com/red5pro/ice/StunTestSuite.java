@@ -1,6 +1,7 @@
 /* See LICENSE.md for license information */
 package com.red5pro.ice;
 
+import junit.framework.JUnit4TestAdapter;
 import junit.framework.Test;
 import junit.framework.TestCase;
 import junit.framework.TestSuite;
@@ -52,6 +53,8 @@ public class StunTestSuite extends TestCase {
         suite.addTestSuite(com.red5pro.ice.message.MessageTest.class);
         // transactions (simplified tests for transaction ID generation)
         suite.addTestSuite(com.red5pro.ice.TransactionSupportTests.class);
+        // connectivity check pacing (JUnit 4)
+        suite.addTest(new JUnit4TestAdapter(ConnectivityCheckPacingTest.class));
         // Note: ShallowStackTest and MessageEventDispatchingTest have been removed
         // as they relied on deprecated standalone StunStack usage. The core ICE
         // functionality is tested through RoleConflictResolutionTest which exercises
