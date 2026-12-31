@@ -32,6 +32,11 @@ public class CandidatePair implements Comparable<CandidatePair> {
     private static final long MATH_POW_2_32 = 1L << 32;
 
     /**
+     * The port signaled for TCP active candidates (RFC 6544 Section 4.5), which do not listen for connections.
+     */
+    private static final int MASKED_TCP_PORT = 9;
+
+    /**
      * A Comparator using the compareTo method of the CandidatePair.
      */
     public static final PairComparator comparator = new PairComparator();
@@ -230,6 +235,17 @@ public class CandidatePair implements Comparable<CandidatePair> {
         }
         this.connCheckTranID = tranID;
         getParentComponent().getParentStream().firePairPropertyChange(this, IceMediaStream.PROPERTY_PAIR_STATE_CHANGED, oldState, newState);
+    }
+
+    /**
+     * Determines whether the remote candidate of this pair only opens outbound TCP connections. Such a candidate is signaled as TCP active
+     * with the masked port 9 (RFC 6544 Section 4.5), so we can not connect to it and have to wait for the peer to connect to us.
+     *
+     * @return true if no connectivity check can be sent for this pair and false otherwise
+     */
+    boolean isRemoteOutboundOnly() {
+        return remoteCandidate.getTcpType() == CandidateTcpType.ACTIVE
+                && remoteCandidate.getTransportAddress().getPort() == MASKED_TCP_PORT;
     }
 
     /**

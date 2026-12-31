@@ -75,7 +75,7 @@ public class Agent {
     /**
      * The version of the library.
      */
-    private final static String VERSION = "1.2.19";
+    private final static String VERSION = "1.2.20";
 
     /**
      * Secure random for shared use.
@@ -1716,6 +1716,8 @@ public class Agent {
         checkList.scheduleTriggeredCheck(triggerPair);
         if (wasFrozen && !checkList.isFrozen()) {
             connCheckClient.startChecks(checkList);
+        } else {
+            connCheckClient.startTriggeredChecks(checkList);
         }
     }
 
@@ -1737,6 +1739,7 @@ public class Agent {
             logger.debug("Set use-candidate true from {} (not trickling) for pair {}", useCandidate, validPair.toShortString());
             validPair.setUseCandidateReceived();
             parentStream.getCheckList().scheduleTriggeredCheck(validPair);
+            connCheckClient.startTriggeredChecks(parentStream.getCheckList());
         }
     }
 
@@ -1759,6 +1762,7 @@ public class Agent {
             logger.trace("Verify if nominated pair answer again");
             pair.nominate();
             parentStream.getCheckList().scheduleTriggeredCheck(pair);
+            connCheckClient.startTriggeredChecks(parentStream.getCheckList());
         }
     }
 

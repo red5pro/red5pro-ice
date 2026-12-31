@@ -6,7 +6,8 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Future;
 
 import com.red5pro.ice.attribute.Attribute;
@@ -63,9 +64,9 @@ class ConnectivityCheckClient implements ResponseCollector {
     private final StunStack stunStack;
 
     /**
-     * The {@link PaceMaker}s that are currently running checks in this client.
+     * The {@link PaceMaker}s that are currently running checks in this client, at most one for each {@link CheckList}.
      */
-    private final CopyOnWriteArraySet<Future<?>> paceMakerFutures = new CopyOnWriteArraySet<>();
+    private final ConcurrentMap<CheckList, PaceMaker> paceMakers = new ConcurrentHashMap<>();
 
     /**
      * Timer that is used to let some seconds before a CheckList is considered as FAILED.
@@ -124,12 +125,43 @@ class ConnectivityCheckClient implements ResponseCollector {
     }
 
     /**
-     * Starts client connectivity checks for the {@link CandidatePair}s in checkList
+     * Starts client connectivity checks for the {@link CandidatePair}s in checkList. If they are already running, the time in which new
+     * checks are started begins again.
      *
      * @param checkList the {@link CheckList} to start client side connectivity checks for.
      */
     public void startChecks(CheckList checkList) {
-        paceMakerFutures.add(parentAgent.submit(new PaceMaker(checkList)));
+        paceMakers.compute(checkList, (list, running) -> {
+            if (running != null) {
+                running.restartWindow();
+                return running;
+            }
+            return submitPaceMaker(list);
+        });
+    }
+
+    /**
+     * Makes sure that the triggered checks queued in checkList are sent, even if the time in which its ordinary checks are started is over.
+     * Does nothing unless the parent {@link Agent} is a full ICE agent that is still trying to establish connectivity.
+     *
+     * @param checkList the {@link CheckList} that a triggered check has been scheduled in
+     */
+    void startTriggeredChecks(CheckList checkList) {
+        if (!parentAgent.isIceLite() && parentAgent.getState() == IceProcessingState.RUNNING) {
+            paceMakers.computeIfAbsent(checkList, this::submitPaceMaker);
+        }
+    }
+
+    /**
+     * Creates a {@link PaceMaker} and submits it for execution.
+     *
+     * @param checkList the {@link CheckList} to send checks for
+     * @return the new {@link PaceMaker} or null if it could not be submitted
+     */
+    private PaceMaker submitPaceMaker(CheckList checkList) {
+        PaceMaker paceMaker = new PaceMaker(checkList);
+        paceMaker.future = parentAgent.submit(paceMaker);
+        return paceMaker.future == null ? null : paceMaker;
     }
 
     /**
@@ -631,7 +663,9 @@ class ConnectivityCheckClient implements ResponseCollector {
             boolean wasControlling = (request.getAttribute(Attribute.Type.ICE_CONTROLLING) != null);
             logger.debug("Switching to isControlling={}", !wasControlling);
             parentAgent.setControlling(!wasControlling);
-            pair.getParentComponent().getParentStream().getCheckList().scheduleTriggeredCheck(pair);
+            CheckList checkList = pair.getParentComponent().getParentStream().getCheckList();
+            checkList.scheduleTriggeredCheck(pair);
+            startTriggeredChecks(checkList);
         } else {
             int code = cl * 100 + co;
             logger.debug("Error response for pair: " + pair.toShortString() + ", failing.  Code = " + code + "(class=" + cl + "; number="
@@ -657,11 +691,10 @@ class ConnectivityCheckClient implements ResponseCollector {
      * Stops and removes all PaceMakers.
      */
     public void stop() {
-        paceMakerFutures.forEach(paceMakerFuture -> {
-            if (!paceMakerFuture.isDone()) {
-                paceMakerFuture.cancel(true);
+        paceMakers.forEach((checkList, paceMaker) -> {
+            if (paceMakers.remove(checkList, paceMaker)) {
+                paceMaker.future.cancel(true);
             }
-            paceMakerFutures.remove(paceMakerFuture);
         });
         timerFutures.forEach((key, future) -> {
             future.cancel(true);
@@ -676,11 +709,9 @@ class ConnectivityCheckClient implements ResponseCollector {
      * @return true if the check was sent successfully
      */
     private boolean sendAndUpdateState(CandidatePair pairToCheck) {
-        // skip TCP active candidates with a destination port of 9 (masked)
-        RemoteCandidate remoteCandidate = pairToCheck.getRemoteCandidate();
-        if (remoteCandidate.getTcpType() == CandidateTcpType.ACTIVE && remoteCandidate.getTransportAddress().getPort() == 9) {
+        if (pairToCheck.isRemoteOutboundOnly()) {
             logger.debug("TCP remote candidate is active with masked port, skip attempt to connect directly. Type: {}",
-                    remoteCandidate.getType());
+                    pairToCheck.getRemoteCandidate().getType());
             return false;
         }
         // RFC 5389 Section 7.2.1: RTO >= 500ms, Rc = 7 (6 retransmissions), double RTO each time up to max
@@ -704,7 +735,15 @@ class ConnectivityCheckClient implements ResponseCollector {
          */
         private final CheckList checkList;
 
-        private long checkStartTime;
+        /**
+         * The time at which the window for starting new checks began.
+         */
+        private volatile long checkStartTime = System.currentTimeMillis();
+
+        /**
+         * The execution of this PaceMaker, set before it is added to {@link ConnectivityCheckClient#paceMakers}.
+         */
+        private Future<?> future;
 
         /**
          * Creates a new {@link PaceMaker} for this ConnectivityCheckClient.
@@ -713,6 +752,40 @@ class ConnectivityCheckClient implements ResponseCollector {
          */
         public PaceMaker(CheckList checkList) {
             this.checkList = checkList;
+        }
+
+        /**
+         * Begins the window for starting new checks again.
+         */
+        void restartWindow() {
+            checkStartTime = System.currentTimeMillis();
+        }
+
+        /**
+         * Determines whether checks may still be sent, which is no longer the case once this PaceMaker is stopped or the agent is freed.
+         *
+         * @return true if checks may be sent and false otherwise
+         */
+        private boolean canSend() {
+            return parentAgent.isActive() && !Thread.currentThread().isInterrupted();
+        }
+
+        /**
+         * Determines whether to go on for another cycle and unregisters this PaceMaker if not. Both happen atomically with respect to
+         * {@link ConnectivityCheckClient#startTriggeredChecks(CheckList)}, so a triggered check is either seen here or gets a new PaceMaker.
+         *
+         * @return true if this PaceMaker has to go on and false otherwise
+         */
+        private boolean keepRunning() {
+            return paceMakers.computeIfPresent(checkList, (list, registered) -> {
+                if (registered != this) {
+                    return registered;
+                }
+                // checklistTimeout limits how long we continue starting new checks (individual transactions
+                // continue their retransmission schedules independently after being started)
+                boolean inWindow = (System.currentTimeMillis() - checkStartTime) < checklistTimeout;
+                return canSend() && (inWindow || checkList.hasTriggeredChecks()) ? this : null;
+            }) == this;
         }
 
         /**
@@ -737,11 +810,9 @@ class ConnectivityCheckClient implements ResponseCollector {
         @Override
         public void run() {
             Thread.currentThread().setName("ICE PaceMaker: " + parentAgent.getLocalUfrag());
-            // time at which checking started
-            checkStartTime = System.currentTimeMillis();
-            // loop until interrupted or finished
-            do {
-                try {
+            try {
+                // loop until interrupted or finished
+                do {
                     long waitFor = getNextWaitInterval();
                     if (waitFor > 0) {
                         logger.trace("Going to sleep for {} for ufrag: {}", waitFor, parentAgent.getLocalUfrag());
@@ -749,30 +820,26 @@ class ConnectivityCheckClient implements ResponseCollector {
                     }
                     boolean sentAny = false;
                     // Drain all triggered checks first
-                    CandidatePair pairToCheck = checkList.popTriggeredCheck();
-                    while (pairToCheck != null) {
+                    CandidatePair pairToCheck;
+                    while (canSend() && (pairToCheck = checkList.popTriggeredCheck()) != null) {
                         sentAny |= sendAndUpdateState(pairToCheck);
-                        pairToCheck = checkList.popTriggeredCheck();
                     }
                     // Then drain all ordinary WAITING pairs (RED5DEV-2052: ensures all candidates
                     // on multi-homed hosts get checked in the same cycle)
-                    pairToCheck = checkList.getNextOrdinaryPairToCheck();
-                    while (pairToCheck != null) {
+                    while (canSend() && (pairToCheck = checkList.getNextOrdinaryPairToCheck()) != null) {
                         sentAny |= sendAndUpdateState(pairToCheck);
-                        pairToCheck = checkList.getNextOrdinaryPairToCheck();
                     }
                     if (!sentAny) {
                         // done sending checks for this list
                         checkList.fireEndOfOrdinaryChecks();
                     }
-                } catch (InterruptedException e) {
-                    // message isn't all that important generally
-                    logger.trace("PaceMaker got interrupted", e);
-                }
-                // checklistTimeout limits how long we continue starting new checks (individual transactions
-                // continue their retransmission schedules independently after being started)
-            } while ((System.currentTimeMillis() - checkStartTime) < checklistTimeout && parentAgent.isActive()); // exit when the agent is no longer active
-            //logger.trace("exit");
+                } while (keepRunning());
+            } catch (InterruptedException e) {
+                // message isn't all that important generally
+                logger.trace("PaceMaker got interrupted", e);
+            } finally {
+                paceMakers.remove(checkList, this);
+            }
         }
     }
 

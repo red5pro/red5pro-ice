@@ -1,7 +1,7 @@
 #!/bin/bash
 
-VERSION=1.2.19
-PREVIOUS_VERSION=1.2.18
+VERSION=1.2.20
+PREVIOUS_VERSION=1.2.19
 
 # update version numbers
 echo "Updating version numbers to $VERSION"
